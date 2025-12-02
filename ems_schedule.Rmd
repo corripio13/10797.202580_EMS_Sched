@@ -1,0 +1,259 @@
+
+---
+title: "EMS Peak-Shift Scheduling (LP / lpSolve)"
+author: "Hayden L."
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(lpSolve)
+library(dplyr)
+```
+
+## Problem Formulation
+### Sets and Indices
+
+<ul>
+<li>Staff: i = 1..12 (P1–P4 paramedics, E1–E8 EMTs)</li>
+<li>Days: d = 1..7 (Mon–Sun)</li>
+</ul>
+
+### Decision Variables
+
+`x[i,d] = 1` if staff member i works on day d, 0 otherwise.
+
+### Objective Function
+
+Minimize total wage cost:
+
+`minimize SUM_i SUM_d w[i,d] * x[i,d]`
+
+wherein wages are:
+
+<ul>
+<li>Paramedics: $250 weekday, $300 weekend</li>
+<li>EMT: $180 weekday, $220 weekend</li>
+</ul>
+
+### Constraints
+**1. Daily staffing**
+
+`SUM_i x[i,d] ≥ required_staff[d]`
+
+**2. Daily paramedic minimum**
+
+`SUM_paramedics x[i,d] ≥ min_paramedics[d]`
+
+**3. Weekly workload limit**
+
+`SUM_d x[i,d] ≤ 5 (for all staff)`
+
+**4. Requested days off**
+
+`x[i,d] = 0` for the following pairs:
+
+<ul>
+<li>P1 Sunday</li>
+<li>P4 Monday, Tuesday</li>
+<li>E2 Saturday, Sunday</li>
+<li>E5 Friday</li>
+</ul>
+
+**5. Maximum 4 consecutive days**
+
+For each employee and any 5-day window:
+
+`SUM_{t=d..d+4} x[i,t] ≤ 4`
+
+## 1. Read input files
+
+```{r read-data}
+staff <- read.csv("staff.csv", stringsAsFactors = FALSE)
+requirements <- read.csv("requirements.csv", stringsAsFactors = FALSE)
+
+staff
+requirements
+```
+
+## 2. Build MIP
+
+```{r build-model}
+staff_ids <- staff$staff_id
+days <- requirements$day_num
+n_staff <- nrow(staff)
+n_days <- length(days)
+
+var_index <- function(i, d) {
+  (i - 1) * n_days + d
+}
+n_vars <- n_staff * n_days
+
+wages <- numeric(n_vars)
+for (i in seq_len(n_staff)) {
+  for (d in days) {
+    idx <- var_index(i, d)
+    is_weekend <- d %in% c(6,7)
+    wages[idx] <- ifelse(is_weekend, staff$weekend_wage[i], staff$weekday_wage[i])
+  }
+}
+
+A <- NULL
+dir <- c()
+rhs <- c()
+
+for (d in days) {
+  row <- rep(0, n_vars)
+  for (i in seq_len(n_staff)) row[var_index(i,d)] <- 1
+  A <- rbind(A, row)
+  dir <- c(dir, ">=")
+  rhs <- c(rhs, requirements$min_staff[requirements$day_num == d])
+}
+
+paramedic_indices <- which(staff$type == "Paramedic")
+for (d in days) {
+  row <- rep(0, n_vars)
+  for (i in paramedic_indices) row[var_index(i,d)] <- 1
+  A <- rbind(A, row)
+  dir <- c(dir, ">=")
+  rhs <- c(rhs, requirements$min_paramedics[requirements$day_num == d])
+}
+
+for (i in seq_len(n_staff)) {
+  row <- rep(0, n_vars)
+  for (d in days) row[var_index(i,d)] <- 1
+  A <- rbind(A, row)
+  dir <- c(dir, "<=")
+  rhs <- c(rhs, 5)
+}
+
+make_eq_zero <- function(staff_id, daynum) {
+  i <- which(staff$staff_id == staff_id)
+  row <- rep(0, n_vars)
+  row[var_index(i, daynum)] <- 1
+  A <<- rbind(A, row)
+  dir <<- c(dir, "==")
+  rhs <<- c(rhs, 0)
+}
+make_eq_zero("P1", 7)
+make_eq_zero("P4", 1)
+make_eq_zero("P4", 2)
+make_eq_zero("E2", 6)
+make_eq_zero("E2", 7)
+make_eq_zero("E5", 5)
+
+for (i in seq_len(n_staff)) {
+  for (start in 1:3) {
+    row <- rep(0, n_vars)
+    for (d in start:(start+4)) row[var_index(i,d)] <- 1
+    A <- rbind(A, row)
+    dir <- c(dir, "<=")
+    rhs <- c(rhs, 4)
+  }
+}
+
+types <- rep("binary", n_vars)
+```
+
+## 3. Solve with lpSolve
+
+```{r solve}
+solution <- lp(direction = "min",
+               objective.in = wages,
+               const.mat = A,
+               const.dir = dir,
+               const.rhs = rhs,
+               all.bin = TRUE)
+
+solution$status
+
+if (solution$status != 0) stop("No optimal solution found.")
+
+xsol <- solution$solution
+mat <- matrix(xsol, nrow = n_staff, ncol = n_days, byrow = TRUE)
+rownames(mat) <- staff$staff_id
+colnames(mat) <- c("Mon","Tue","Wed","Thu","Fri","Sat","Sun")
+mat
+```
+
+```{r gantt-schedule, fig.width=10, fig.height=6}
+library(ggplot2)
+library(tidyr)
+library(dplyr)
+
+plot_df <- as.data.frame(mat)
+plot_df$Staff <- rownames(mat)
+
+plot_df <- plot_df |> 
+  pivot_longer(-Staff, names_to = "Day", values_to = "Work")
+
+plot_df$Day <- factor(plot_df$Day, levels = c("Mon","Tue","Wed","Thu","Fri","Sat","Sun"))
+
+ggplot(plot_df, aes(x = Day, y = Staff, fill = factor(Work))) +
+  geom_tile(color = "white") +
+  scale_fill_manual(values = c("0" = "white", "1" = "steelblue"),
+                    labels = c("Off", "Working"),
+                    name = "Shift Status") +
+  labs(title = "EMS Weekly Peak-Shift Schedule",
+       subtitle = "Each colored block represents one 10-hour shift",
+       x = "Day",
+       y = "Staff Member") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+```
+
+## 4. Schedule and Cost Output
+
+```{r output}
+staff_schedule <- data.frame(staff_id = staff$staff_id,
+                             name = staff$name,
+                             type = staff$type,
+                             stringsAsFactors = FALSE)
+
+staff_schedule$days_vector <- apply(mat, 1, function(r) paste(ifelse(r==1, "✓", "-"), collapse=" | "))
+staff_schedule$total_days <- rowSums(mat)
+
+staff_schedule$cost <- 0
+for (i in seq_len(n_staff)) {
+  for (d in seq_len(n_days)) {
+    if (mat[i,d] == 1) {
+      staff_schedule$cost[i] <- staff_schedule$cost[i] +
+        ifelse(d %in% c(6,7), staff$weekend_wage[i], staff$weekday_wage[i])
+    }
+  }
+}
+
+staff_schedule
+
+daily_totals <- colSums(mat)
+paramedic_totals <- colSums(mat[staff$type=="Paramedic",])
+
+data.frame(Day = colnames(mat),
+           Total = daily_totals,
+           Paramedics = paramedic_totals)
+
+sum(staff_schedule$cost)
+```
+
+## 5. Constraint Verification
+
+```{r verify}
+verify_ok <- TRUE
+
+if (any(daily_totals < requirements$min_staff)) print("Daily staffing violation")
+if (any(paramedic_totals < requirements$min_paramedics)) print("Paramedic violation")
+if (any(staff_schedule$total_days > 5)) print("Staff over 5 days")
+
+for (i in seq_len(n_staff)) {
+  run <- 0; maxrun <- 0
+  for (d in seq_len(n_days)) {
+    if (mat[i,d]==1) { run <- run+1; maxrun <- max(maxrun,run) } else run <- 0
+  }
+  if (maxrun > 4) cat(staff$staff_id[i], "more than 4 consecutive days
+")
+}
+
+verify_ok
+```
